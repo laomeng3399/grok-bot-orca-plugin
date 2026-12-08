@@ -1,4 +1,8 @@
-# Grok Bot for Orca & Mirasim
+# Grok Bot (Unofficial) for Orca & Mirasim
+
+> **Unofficial community fork（非官方社区 fork）**：本仓库是 [WoYun520/grok-bot-orca-plugin](https://github.com/WoYun520/grok-bot-orca-plugin) 的社区 fork，由 laomeng3399 维护，与 Grok、xAI、Cursor 没有任何关联。
+>
+> 本次 fork 的改动：删除了未使用的钥匙串提取代码（`src/vendor/grok-bot-sdk/desktop.mjs`），登录链接改走 PowerShell 打开并加 URL 白名单校验；凭证存储暂未改动，仍写本地明文文件（见下方隐私与安全）。
 
 > 把你云端所有的 **Grok Bot** 直接搬进 [Orca](https://www.onorca.dev) 和 [Mirasim](https://mirasim.ai) 里聊天与干活 —— 零中转、保留云端记忆与沙盒，支持侧边栏常驻、双栏大屏工作台、全端历史同步、双向联动与共享 MCP Server。
 >
@@ -44,13 +48,13 @@
 
 ```bash
 # 从 GitHub 安装（首次会展示权限清单，确认后加上提示的 --approve 参数完成授权）
-orca plugin install WoYun520/grok-bot-orca-plugin
+orca plugin install laomeng3399/grok-bot-orca-plugin
 ```
 
 或直接克隆到本地安装：
 
 ```bash
-git clone https://github.com/WoYun520/grok-bot-orca-plugin.git
+git clone https://github.com/laomeng3399/grok-bot-orca-plugin.git
 orca plugin install ./grok-bot-orca-plugin
 ```
 
@@ -68,10 +72,10 @@ orca plugin install ./grok-bot-orca-plugin
 
 ```bash
 # 一句话安装（自动拉取仓库、装好空间应用与全局 MCP，并弹出浏览器完成授权）
-curl -fsSL https://raw.githubusercontent.com/WoYun520/grok-bot-orca-plugin/main/mirasim/install.sh | bash -s -- --login
+curl -fsSL https://raw.githubusercontent.com/laomeng3399/grok-bot-orca-plugin/main/mirasim/install.sh | bash -s -- --login
 
 # 如果本机已登录过 Orca 版，直接复用已有凭证（免重新登录）：
-curl -fsSL https://raw.githubusercontent.com/WoYun520/grok-bot-orca-plugin/main/mirasim/install.sh | bash -s -- --login --import-existing
+curl -fsSL https://raw.githubusercontent.com/laomeng3399/grok-bot-orca-plugin/main/mirasim/install.sh | bash -s -- --login --import-existing
 ```
 
 | 能力 | Orca 插件 | Mirasim 原生空间应用 + MCP |
@@ -92,6 +96,7 @@ curl -fsSL https://raw.githubusercontent.com/WoYun520/grok-bot-orca-plugin/main/
 
 - **零中转、零遥测**：插件直接与你的 Grok Bot 云端接口（或本机 Grok Bot Anywhere）通信，不经过任何第三方服务器，不收集任何数据。
 - **凭证仅保存在本机**：SDK 授权凭证写入 `~/.config/orca-grok-bot-sdk/credentials.json`（文件权限 `0600`），绝不写入项目目录或插件目录。
+- **凭证存储尚未迁移**：凭证目前仍写 `~/.config/orca-grok-bot-sdk/credentials.json`（`0600`），尚未改走 Orca 的 `secrets:own` 系统钥匙串；待后续版本迁移。
 - **最小化权限声明**：所有 Orca 能力声明均可在 [orca-plugin.json](./orca-plugin.json) 中公开审计。
 
 ---
