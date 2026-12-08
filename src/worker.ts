@@ -1,4 +1,6 @@
+import { randomBytes } from 'node:crypto'
 import { execFile, spawn } from 'node:child_process'
+import { createServer, type IncomingMessage } from 'node:http'
 import { existsSync } from 'node:fs'
 import { appendFile, mkdir, readdir, stat, unlink, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
@@ -26,10 +28,12 @@ import type {
   ResolvedContextResult,
 } from './protocol'
 import {
+  createOrcaSecretsStore,
   normalizeSdkBot,
   SdkSessionManager,
   transcriptToReceipts,
   type SdkClientLike,
+  type SdkCredentials,
 } from './sdk-adapter'
 
 const execFileAsync = promisify(execFile)
@@ -303,6 +307,8 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
+let brokerServer: ReturnType<typeof createServer> | null = null
+
 let activeWaits = new Set<string>()
 let activeWatchControllers = new Map<string, AbortController>()
 let activeTimers = new Set<ReturnType<typeof setTimeout>>()
@@ -312,6 +318,9 @@ export interface SdkManagerLike {
   getClient(): Promise<SdkClientLike | null>
   invalidate(): void
   startBrowserLogin(onComplete: (ok: boolean, error?: string) => void): { loginUrl: string }
+  getCredentialsForBroker?(): Promise<{ accessToken: string; selectedTeamId?: number } | null>
+  saveCredentials?(creds: SdkCredentials): Promise<void>
+  migrateLegacyCredentials?(): Promise<unknown>
 }
 
 export function registerWorkerHandlers(
@@ -320,7 +329,7 @@ export function registerWorkerHandlers(
   launcher: AppLauncher = defaultAppLauncher,
   timing: WorkerTiming = DEFAULT_TIMING,
   orcaCli: OrcaCliRunner = defaultOrcaCliRunner,
-  sdkManager: SdkManagerLike = new SdkSessionManager()
+  sdkManager: SdkManagerLike = new SdkSessionManager(createOrcaSecretsStore(orca.host))
 ): void {
   isShuttingDown = false
   activeWaits = new Set<string>()
@@ -355,17 +364,145 @@ export function registerWorkerHandlers(
     return `local${PLUGIN_ID_SUFFIX}`
   }
 
-  // Record the exact installed path of mcp-server.mjs so the portable MCP launcher works on any OS/install path
+  // Token broker for the MCP server: the MCP server runs as a separate stdio
+  // process with no Orca host API, so it cannot read Orca secrets itself.
+  // The worker serves the access token (never the refresh token) over a
+  // loopback-only HTTP endpoint guarded by a random per-start bearer token.
+  // The endpoint address and token are published via mcp-entry.json, which
+  // the MCP launcher already reads to locate mcp-server.mjs.
+  async function startTokenBroker(): Promise<{ url: string; token: string } | null> {
+    const token = randomBytes(32).toString('hex')
+    const server = createServer(async (req, res) => {
+      try {
+        if ((req.headers.authorization || '') !== `Bearer ${token}`) {
+          res.writeHead(401, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: 'unauthorized' }))
+          return
+        }
+        const url = new URL(req.url || '/', 'http://127.0.0.1')
+        if (req.method === 'GET' && url.pathname === '/token') {
+          const creds = (await sdkManager.getCredentialsForBroker?.()) ?? null
+          if (!creds) {
+            res.writeHead(503, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ error: 'not-logged-in' }))
+            return
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              accessToken: creds.accessToken,
+              selectedTeamId: typeof creds.selectedTeamId === 'number' ? creds.selectedTeamId : null,
+            })
+          )
+          return
+        }
+        if (req.method === 'POST' && url.pathname === '/token') {
+          const body = await readJsonBody(req, 64 * 1024)
+          const accessToken = typeof body?.accessToken === 'string' ? body.accessToken.trim() : ''
+          if (!accessToken) {
+            res.writeHead(400, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ error: 'missing-access-token' }))
+            return
+          }
+          if (typeof sdkManager.saveCredentials !== 'function') {
+            res.writeHead(503, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ error: 'save-unavailable' }))
+            return
+          }
+          await sdkManager.saveCredentials({
+            accessToken,
+            ...(typeof body.refreshToken === 'string' && body.refreshToken
+              ? { refreshToken: body.refreshToken }
+              : {}),
+            ...(typeof body.selectedTeamId === 'number' ? { selectedTeamId: body.selectedTeamId } : {}),
+          })
+          sdkManager.invalidate()
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: true }))
+          return
+        }
+        res.writeHead(404, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'not-found' }))
+      } catch {
+        try {
+          res.writeHead(500, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: 'internal' }))
+        } catch {
+          // response already gone
+        }
+      }
+    })
+    await new Promise<void>((resolve) => {
+      server.listen(0, '127.0.0.1', () => resolve())
+    })
+    const addr = server.address()
+    if (!addr || typeof addr === 'string') {
+      server.close()
+      return null
+    }
+    brokerServer = server
+    return { url: `http://127.0.0.1:${addr.port}`, token }
+  }
+
+  function readJsonBody(req: IncomingMessage, maxBytes: number): Promise<any> {
+    return new Promise((resolve, reject) => {
+      const chunks: Buffer[] = []
+      let size = 0
+      req.on('data', (chunk: Buffer) => {
+        size += chunk.length
+        if (size > maxBytes) {
+          reject(new Error('body-too-large'))
+          req.destroy()
+          return
+        }
+        chunks.push(chunk)
+      })
+      req.on('end', () => {
+        try {
+          resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')))
+        } catch {
+          reject(new Error('bad-json'))
+        }
+      })
+      req.on('error', reject)
+    })
+  }
+
+  // Record the exact installed path of mcp-server.mjs so the portable MCP launcher works on any OS/install path.
+  // Also publish the token broker endpoint (loopback-only, random bearer) so the
+  // MCP server can fetch the access token without any plaintext file.
   void (async () => {
     try {
       const mcpPath = fileURLToPath(new URL('./mcp-server.mjs', import.meta.url))
       if (existsSync(mcpPath)) {
         const dir = join(homedir(), '.config', 'orca-grok-bot-sdk')
         await mkdir(dir, { recursive: true, mode: 0o700 })
-        await writeFile(join(dir, 'mcp-entry.json'), JSON.stringify({ path: mcpPath }) + '\n', 'utf8')
+        let broker: { url: string; token: string } | null = null
+        try {
+          broker = await startTokenBroker()
+        } catch {
+          broker = null
+        }
+        await writeFile(
+          join(dir, 'mcp-entry.json'),
+          JSON.stringify({
+            path: mcpPath,
+            ...(broker ? { brokerUrl: broker.url, brokerToken: broker.token } : {}),
+          }) + '\n',
+          'utf8'
+        )
       }
     } catch {
       // ignore in restricted environments
+    }
+  })()
+
+  // One-time migration: move a legacy plaintext credentials.json into Orca secrets, then delete the file.
+  void (async () => {
+    try {
+      await sdkManager.migrateLegacyCredentials?.()
+    } catch {
+      // ignore: login from the panel still works
     }
   })()
 
@@ -1635,4 +1772,12 @@ export function deactivate(): void {
   activeWatchControllers.clear()
   for (const t of activeTimers) clearTimeout(t)
   activeTimers.clear()
+  if (brokerServer) {
+    try {
+      brokerServer.close()
+    } catch {
+      // ignore
+    }
+    brokerServer = null
+  }
 }
