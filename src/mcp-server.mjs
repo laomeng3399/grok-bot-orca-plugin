@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { readFile, stat } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -15,7 +15,11 @@ const SERVER_INFO = {
   version: '0.5.4',
 }
 
-const SDK_CREDENTIALS_PATH = join(homedir(), '.config', 'orca-grok-bot-sdk', 'credentials.json')
+// The worker publishes the token broker endpoint (loopback-only, random bearer)
+// in mcp-entry.json. The MCP server has no Orca host API, so it fetches the
+// access token from the broker instead of reading any plaintext file.
+// The refresh token never leaves the worker's OS-keyring secrets.
+const BROKER_ENTRY_PATH = join(homedir(), '.config', 'orca-grok-bot-sdk', 'mcp-entry.json')
 
 function resolveGrokBotCommand() {
   const localBin = join(homedir(), '.local', 'bin', 'grok-bot')
@@ -53,20 +57,46 @@ export async function defaultCliRunner(args, timeoutMs = 60000) {
   }
 }
 
-let cachedSdkMtime = 0
+let cachedBrokerToken = ''
 let cachedSdkClient = null
 
-export async function defaultSdkLoader(credsPath = SDK_CREDENTIALS_PATH) {
-  if (!existsSync(credsPath)) return null
+async function readBrokerEntry() {
   try {
-    const st = await stat(credsPath)
-    if (cachedSdkClient && st.mtimeMs === cachedSdkMtime) return cachedSdkClient
-    const raw = JSON.parse(await readFile(credsPath, 'utf8'))
-    if (!raw?.accessToken) return null
-    const opts = { accessToken: raw.accessToken }
-    if (typeof raw.selectedTeamId === 'number') opts.teamId = raw.selectedTeamId
+    const raw = JSON.parse(await readFile(BROKER_ENTRY_PATH, 'utf8'))
+    if (raw && typeof raw.brokerUrl === 'string' && typeof raw.brokerToken === 'string') {
+      return { brokerUrl: raw.brokerUrl, brokerToken: raw.brokerToken }
+    }
+  } catch {
+    // no entry yet (worker hasn't started) — fall through to null
+  }
+  return null
+}
+
+async function fetchBrokerToken(entry) {
+  const res = await fetch(`${entry.brokerUrl}/token`, {
+    headers: { Authorization: `Bearer ${entry.brokerToken}` },
+    signal: AbortSignal.timeout(5000),
+  })
+  if (!res.ok) return null
+  const data = await res.json()
+  if (!data || typeof data.accessToken !== 'string' || !data.accessToken.trim()) return null
+  return {
+    accessToken: data.accessToken.trim(),
+    selectedTeamId: typeof data.selectedTeamId === 'number' ? data.selectedTeamId : undefined,
+  }
+}
+
+export async function defaultSdkLoader() {
+  const entry = await readBrokerEntry()
+  if (!entry) return null
+  try {
+    const creds = await fetchBrokerToken(entry)
+    if (!creds) return null
+    if (cachedSdkClient && creds.accessToken === cachedBrokerToken) return cachedSdkClient
+    const opts = { accessToken: creds.accessToken }
+    if (typeof creds.selectedTeamId === 'number') opts.teamId = creds.selectedTeamId
     cachedSdkClient = new GrokBotClient(opts)
-    cachedSdkMtime = st.mtimeMs
+    cachedBrokerToken = creds.accessToken
     return cachedSdkClient
   } catch {
     return null
