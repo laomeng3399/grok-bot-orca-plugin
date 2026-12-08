@@ -1,16 +1,16 @@
 {
   "manifestVersion": 2,
   "id": "grok-bot-direct",
-  "name": "Grok Bot",
+  "name": "Grok Bot (Unofficial)",
   "version": "0.5.4",
-  "description": "Dual-engine (grok-bot-sdk direct + GBA fallback) sidebar panel, full-width workbench tab, full cloud history, real-time SSE replies, one-click Orca dispatch, and built-in MCP server.",
+  "description": "Unofficial community fork (maintained by laomeng3399) of WoYun520/grok-bot-orca-plugin. Not affiliated with Grok, xAI, or Cursor. Dual-engine (grok-bot-sdk direct + GBA fallback) sidebar panel, full-width workbench tab, full cloud history, real-time SSE replies, one-click Orca dispatch, and built-in MCP server.",
   "author": {
     "name": "WoYun520",
     "url": "https://github.com/WoYun520"
   },
   "license": "MIT",
-  "repository": "https://github.com/WoYun520/grok-bot-orca-plugin",
-  "homepage": "https://github.com/WoYun520/grok-bot-orca-plugin",
+  "repository": "https://github.com/laomeng3399/grok-bot-orca-plugin",
+  "homepage": "https://github.com/laomeng3399/grok-bot-orca-plugin",
   "engines": {
     "orca": ">=1.4.291"
   },
@@ -81,6 +81,7 @@
     ]
   },
   "capabilities": [
+    { "kind": "secrets:own" },
     { "kind": "storage:own" },
     { "kind": "workspace:read" },
     { "kind": "agent:read" },
