@@ -47,14 +47,38 @@ Options:
   return opts;
 }
 
+// Only the Grok Bot OAuth login URL is ever opened: https://cursor.com/loginDeepControl
+// (no userinfo, no fragment). Anything else is rejected outright — the URL is never
+// passed through a shell.
+function validateLoginUrl(url) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error(`登录链接无效：${url}`);
+  }
+  if (
+    parsed.protocol !== 'https:' ||
+    parsed.hostname !== 'cursor.com' ||
+    parsed.pathname !== '/loginDeepControl' ||
+    parsed.username ||
+    parsed.password ||
+    parsed.hash
+  ) {
+    throw new Error(`登录链接不在白名单内，拒绝打开：${url}`);
+  }
+  return parsed.toString();
+}
+
 function openUrlInBrowser(url) {
+  const safeUrl = validateLoginUrl(url);
   try {
     if (process.platform === 'darwin') {
-      spawn('open', [url], { stdio: 'ignore', detached: true }).unref();
+      spawn('open', [safeUrl], { stdio: 'ignore', detached: true }).unref();
     } else if (process.platform === 'win32') {
-      spawn('cmd', ['/c', 'start', '', url], { stdio: 'ignore', detached: true }).unref();
+      spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', 'Start-Process $args[0]', safeUrl], { stdio: 'ignore', detached: true }).unref();
     } else {
-      spawn('xdg-open', [url], { stdio: 'ignore', detached: true }).unref();
+      spawn('xdg-open', [safeUrl], { stdio: 'ignore', detached: true }).unref();
     }
   } catch {
     // Non-fatal: the URL is always printed to stdout
