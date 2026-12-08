@@ -96,7 +96,7 @@ curl -fsSL https://raw.githubusercontent.com/laomeng3399/grok-bot-orca-plugin/ma
 
 - **零中转、零遥测**：插件直接与你的 Grok Bot 云端接口（或本机 Grok Bot Anywhere）通信，不经过任何第三方服务器，不收集任何数据。
 - **凭证仅保存在本机**：SDK 授权凭证写入 `~/.config/orca-grok-bot-sdk/credentials.json`（文件权限 `0600`），绝不写入项目目录或插件目录。
-- **凭证存储尚未迁移**：凭证目前仍写 `~/.config/orca-grok-bot-sdk/credentials.json`（`0600`），尚未改走 Orca 的 `secrets:own` 系统钥匙串；待后续版本迁移。
+- **凭证存在系统钥匙串**：SDK 授权凭证存在 Orca 的 `secrets:own` 系统钥匙串里，不再写本地明文文件；MCP 服务器需要时由 worker 通过本机回环通道临时给它 accessToken，refreshToken 永不出钥匙串。旧的 `~/.config/orca-grok-bot-sdk/credentials.json` 首次启动时会自动导进钥匙串然后删掉。
 - **最小化权限声明**：所有 Orca 能力声明均可在 [orca-plugin.json](./orca-plugin.json) 中公开审计。
 
 ---
