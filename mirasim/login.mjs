@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { createLogin, pollLogin } from '../src/vendor/grok-bot-sdk/sdk.mjs';
 
-const CREDENTIALS_PATH = join(homedir(), '.config', 'orca-grok-bot-sdk', 'credentials.json');
+const BROKER_ENTRY_PATH = join(homedir(), '.config', 'orca-grok-bot-sdk', 'mcp-entry.json');
 const DEFAULT_PUBLISH_BIN = join(homedir(), '.mirasim', 'bin', 'mirasim-publish');
 
 function parseArgs(argv) {
@@ -28,14 +28,14 @@ function parseArgs(argv) {
       console.log(`Usage: node mirasim/login.mjs [options]
 
 Authorize cloud Grok Bot via browser OAuth and store credentials locally:
-  1. Writes ~/.config/orca-grok-bot-sdk/credentials.json (0600) for the shared MCP server
+  1. Delivers the token to the running Orca worker, which stores it in Orca secrets (OS keyring)
   2. Pipes token via stdin into Mirasim space app secret GROK_BOT_ACCESS_TOKEN
 
 Options:
-  --import-existing      Reuse existing ~/.config/orca-grok-bot-sdk/credentials.json without browser login
+  --import-existing      (已停用：本机凭证文件不再使用，将改为浏览器重新登录）
   --app-id <id>          Mirasim space app id (default: grok-bot)
   --no-browser           Print login URL instead of opening the browser automatically
-  --no-mcp-creds         Skip writing ~/.config/orca-grok-bot-sdk/credentials.json
+  --no-mcp-creds         (已停用：不再写本机凭证文件）
   --no-mirasim-secret    Skip writing Mirasim space app secret
   -h, --help             Show this help message`);
       process.exit(0);
@@ -106,10 +106,33 @@ function setMirasimSecret(appId, secretPayload) {
   }
 }
 
-async function saveLocalCredentials(payload) {
-  await mkdir(dirname(CREDENTIALS_PATH), { recursive: true, mode: 0o700 });
-  await writeFile(CREDENTIALS_PATH, JSON.stringify(payload, null, 2) + '\n', { mode: 0o600 });
-  await chmod(CREDENTIALS_PATH, 0o600);
+// Deliver credentials to the running Orca worker, which stores them in Orca
+// secrets (OS keyring). This script no longer writes any credential file.
+async function deliverToOrcaBroker(creds) {
+  let entry;
+  try {
+    entry = JSON.parse(await readFile(BROKER_ENTRY_PATH, 'utf8'));
+  } catch {
+    return { ok: false, reason: 'no-broker-entry' };
+  }
+  if (!entry || typeof entry.brokerUrl !== 'string' || typeof entry.brokerToken !== 'string') {
+    return { ok: false, reason: 'no-broker-entry' };
+  }
+  try {
+    const res = await fetch(`${entry.brokerUrl}/token`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${entry.brokerToken}`,
+      },
+      body: JSON.stringify(creds),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return { ok: false, reason: `broker-http-${res.status}` };
+    return { ok: true };
+  } catch {
+    return { ok: false, reason: 'broker-unreachable' };
+  }
 }
 
 async function main() {
@@ -117,43 +140,30 @@ async function main() {
   let creds;
 
   if (opts.importExisting) {
-    if (!existsSync(CREDENTIALS_PATH)) {
-      console.error(`未找到已有凭证文件：${CREDENTIALS_PATH}`);
-      console.error('请直接运行 `node mirasim/login.mjs` 完成一次浏览器授权登录。');
-      process.exit(1);
-    }
-    const raw = JSON.parse(await readFile(CREDENTIALS_PATH, 'utf8'));
-    if (!raw || typeof raw.accessToken !== 'string' || !raw.accessToken.trim()) {
-      console.error(`凭证文件缺少有效的 accessToken：${CREDENTIALS_PATH}`);
-      process.exit(1);
-    }
-    creds = {
-      accessToken: raw.accessToken.trim(),
-      ...(typeof raw.refreshToken === 'string' && raw.refreshToken ? { refreshToken: raw.refreshToken } : {}),
-      ...(typeof raw.selectedTeamId === 'number' ? { selectedTeamId: raw.selectedTeamId } : {}),
-    };
-    console.log('已读取本机已有 SDK 凭证（不会打印令牌内容）。');
-  } else {
-    const flow = createLogin();
-    console.log('请在浏览器中完成 Grok Bot 云端授权登录：');
-    console.log(flow.loginUrl);
-    if (opts.openBrowser) openUrlInBrowser(flow.loginUrl);
-    process.stdout.write('等待浏览器授权完成');
-    const auth = await pollLogin(flow, {
-      onPending: () => process.stdout.write('.'),
-    });
-    process.stdout.write('\n');
-    creds = {
-      accessToken: auth.accessToken,
-      ...(typeof auth.refreshToken === 'string' && auth.refreshToken ? { refreshToken: auth.refreshToken } : {}),
-      ...(typeof auth.selectedTeamId === 'number' ? { selectedTeamId: auth.selectedTeamId } : {}),
-    };
-    console.log('浏览器授权成功！');
+    console.log('提示：本机凭证文件已停用（凭证改存 Orca 系统钥匙串），改为浏览器重新登录。');
   }
+  const flow = createLogin();
+  console.log('请在浏览器中完成 Grok Bot 云端授权登录：');
+  console.log(flow.loginUrl);
+  if (opts.openBrowser) openUrlInBrowser(flow.loginUrl);
+  process.stdout.write('等待浏览器授权完成');
+  const auth = await pollLogin(flow, {
+    onPending: () => process.stdout.write('.'),
+  });
+  process.stdout.write('\n');
+  creds = {
+    accessToken: auth.accessToken,
+    ...(typeof auth.refreshToken === 'string' && auth.refreshToken ? { refreshToken: auth.refreshToken } : {}),
+    ...(typeof auth.selectedTeamId === 'number' ? { selectedTeamId: auth.selectedTeamId } : {}),
+  };
+  console.log('浏览器授权成功！');
 
-  if (opts.writeMcpCreds && !opts.importExisting) {
-    await saveLocalCredentials(creds);
-    console.log(`已保存本机 MCP 凭证（权限 0600）：${CREDENTIALS_PATH}`);
+  const delivered = await deliverToOrcaBroker(creds);
+  if (delivered.ok) {
+    console.log('已把登录凭证交给 Orca（存进系统钥匙串）。');
+  } else {
+    console.log('Orca 未运行或面板未启动，凭证没有写进 Orca。');
+    console.log('请在 Orca 里打开 Grok Bot 面板点登录完成授权。');
   }
 
   if (opts.writeMirasimSecret) {
