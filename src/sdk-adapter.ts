@@ -1,10 +1,12 @@
 import { existsSync } from 'node:fs'
-import { chmod, mkdir, readFile, stat, writeFile } from 'node:fs/promises'
+import { readFile, unlink } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { createLogin, GrokBotClient, pollLogin, type Bot, type BotEvent, type TranscriptEntry } from './vendor/grok-bot-sdk/sdk.mjs'
 import type { GrokBotItem, GrokReceipt, GrokReply } from './protocol'
 
+// Legacy plaintext credential file (pre-secrets versions). Only read once during
+// migration into Orca secrets, then deleted. Nothing writes this file anymore.
 export const SDK_CREDENTIALS_PATH = join(homedir(), '.config', 'orca-grok-bot-sdk', 'credentials.json')
 
 export interface SdkCredentials {
@@ -184,27 +186,122 @@ export function normalizeSdkBot(
   }
 }
 
+
+/** Single key holding the credentials JSON blob in Orca secrets (OS keyring). */
+export const GROK_CREDENTIALS_SECRET_KEY = 'grok.credentials'
+
+/** Minimal secrets backend. The Orca worker passes a keyring-backed one; tests pass an in-memory one. */
+export interface SecretsStore {
+  get(key: string): Promise<string | null>
+  set(key: string, value: string): Promise<void>
+  delete(key: string): Promise<void>
+}
+
+type SecretsHost = {
+  has?: (method: string) => boolean
+  call: (method: string, args?: object) => Promise<unknown>
+}
+
+async function hostSupports(host: SecretsHost, method: string): Promise<boolean> {
+  try {
+    if (typeof host.has === 'function') return host.has(method)
+  } catch {
+    return false
+  }
+  return true
+}
+
+async function keyringAvailable(host: SecretsHost): Promise<boolean> {
+  try {
+    if (!(await hostSupports(host, 'secrets.protection'))) return false
+    const result = (await host.call('secrets.protection')) as { status?: unknown } | null
+    return result?.status === 'os-keyring'
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Secrets store backed by Orca's OS-keyring secrets (capability `secrets:own`).
+ * Reads return null when the keyring is unavailable; writes throw a clear error
+ * instead of silently falling back to a plaintext file.
+ */
+export function createOrcaSecretsStore(host: SecretsHost): SecretsStore {
+  return {
+    async get(key: string): Promise<string | null> {
+      if (!(await keyringAvailable(host))) return null
+      if (!(await hostSupports(host, 'secrets.get'))) return null
+      try {
+        const result = (await host.call('secrets.get', { key })) as { value?: unknown } | null
+        return typeof result?.value === 'string' ? result.value : null
+      } catch {
+        return null
+      }
+    },
+    async set(key: string, value: string): Promise<void> {
+      if (!(await keyringAvailable(host))) {
+        throw new Error('Orca 系统钥匙串不可用，无法保存登录凭证（secrets.protection 不是 os-keyring）')
+      }
+      await host.call('secrets.set', { key, value })
+    },
+    async delete(key: string): Promise<void> {
+      if (!(await keyringAvailable(host))) {
+        throw new Error('Orca 系统钥匙串不可用，无法删除登录凭证（secrets.protection 不是 os-keyring）')
+      }
+      await host.call('secrets.delete', { key })
+    },
+  }
+}
+
+/** In-memory secrets store for tests. */
+export function createMemorySecretsStore(
+  initial: Record<string, string> = {}
+): SecretsStore & { dump(): Record<string, string> } {
+  const map = new Map<string, string>(Object.entries(initial))
+  return {
+    async get(key: string): Promise<string | null> {
+      return map.has(key) ? map.get(key)! : null
+    },
+    async set(key: string, value: string): Promise<void> {
+      map.set(key, value)
+    },
+    async delete(key: string): Promise<void> {
+      map.delete(key)
+    },
+    dump(): Record<string, string> {
+      return Object.fromEntries(map)
+    },
+  }
+}
+
 export class SdkSessionManager {
-  private credsPath: string
-  private cachedMtimeMs = 0
+  private store: SecretsStore
+  private legacyCredsPath: string
+  private cachedRaw = ''
   private cachedClient: SdkClientLike | null = null
 
-  constructor(credsPath: string = SDK_CREDENTIALS_PATH) {
-    this.credsPath = credsPath
+  constructor(store: SecretsStore, legacyCredsPath: string = SDK_CREDENTIALS_PATH) {
+    this.store = store
+    this.legacyCredsPath = legacyCredsPath
   }
 
   async getClient(): Promise<SdkClientLike | null> {
-    if (!existsSync(this.credsPath)) {
+    let rawJson: string | null = null
+    try {
+      rawJson = await this.store.get(GROK_CREDENTIALS_SECRET_KEY)
+    } catch {
+      rawJson = null
+    }
+    if (!rawJson) {
       this.cachedClient = null
-      this.cachedMtimeMs = 0
+      this.cachedRaw = ''
       return null
     }
     try {
-      const st = await stat(this.credsPath)
-      if (this.cachedClient && st.mtimeMs === this.cachedMtimeMs) {
+      if (this.cachedClient && rawJson === this.cachedRaw) {
         return this.cachedClient
       }
-      const raw = JSON.parse(await readFile(this.credsPath, 'utf8')) as SdkCredentials
+      const raw = JSON.parse(rawJson) as SdkCredentials
       if (!raw || typeof raw.accessToken !== 'string' || !raw.accessToken.trim()) {
         this.cachedClient = null
         return null
@@ -212,7 +309,7 @@ export class SdkSessionManager {
       const opts: any = { accessToken: raw.accessToken.trim() }
       if (typeof raw.selectedTeamId === 'number') opts.teamId = raw.selectedTeamId
       this.cachedClient = new GrokBotClient(opts)
-      this.cachedMtimeMs = st.mtimeMs
+      this.cachedRaw = rawJson
       return this.cachedClient
     } catch {
       this.cachedClient = null
@@ -220,16 +317,77 @@ export class SdkSessionManager {
     }
   }
 
+  /** Credentials for the token broker: access token only — the refresh token never leaves the keyring. */
+  async getCredentialsForBroker(): Promise<{ accessToken: string; selectedTeamId?: number } | null> {
+    let rawJson: string | null = null
+    try {
+      rawJson = await this.store.get(GROK_CREDENTIALS_SECRET_KEY)
+    } catch {
+      return null
+    }
+    if (!rawJson) return null
+    try {
+      const raw = JSON.parse(rawJson) as SdkCredentials
+      if (!raw || typeof raw.accessToken !== 'string' || !raw.accessToken.trim()) return null
+      return {
+        accessToken: raw.accessToken.trim(),
+        ...(typeof raw.selectedTeamId === 'number' ? { selectedTeamId: raw.selectedTeamId } : {}),
+      }
+    } catch {
+      return null
+    }
+  }
+
   invalidate(): void {
     this.cachedClient = null
-    this.cachedMtimeMs = 0
+    this.cachedRaw = ''
   }
 
   async saveCredentials(creds: SdkCredentials): Promise<void> {
-    await mkdir(dirname(this.credsPath), { recursive: true, mode: 0o700 })
-    await writeFile(this.credsPath, JSON.stringify(creds, null, 2) + '\n', { mode: 0o600 })
-    await chmod(this.credsPath, 0o600).catch(() => {})
+    await this.store.set(GROK_CREDENTIALS_SECRET_KEY, JSON.stringify(creds))
     this.invalidate()
+  }
+
+  /**
+   * One-time migration from the legacy plaintext file into Orca secrets.
+   * Order matters: secrets.set first, then delete the file, so a failed write
+   * never loses the token. If secrets already hold credentials, a leftover
+   * plaintext file is stale and is removed as well.
+   */
+  async migrateLegacyCredentials(): Promise<'migrated' | 'already-in-secrets' | 'nothing-to-migrate' | 'failed'> {
+    let existing: string | null = null
+    try {
+      existing = await this.store.get(GROK_CREDENTIALS_SECRET_KEY)
+    } catch {
+      return 'failed'
+    }
+    let legacy: SdkCredentials | null = null
+    try {
+      if (existsSync(this.legacyCredsPath)) {
+        const parsed = JSON.parse(await readFile(this.legacyCredsPath, 'utf8')) as SdkCredentials
+        if (parsed && typeof parsed.accessToken === 'string' && parsed.accessToken.trim()) legacy = parsed
+      }
+    } catch {
+      return 'failed'
+    }
+    if (!legacy) return 'nothing-to-migrate'
+    if (!existing) {
+      try {
+        await this.saveCredentials({
+          accessToken: legacy.accessToken.trim(),
+          refreshToken: typeof legacy.refreshToken === 'string' ? legacy.refreshToken : undefined,
+          selectedTeamId: typeof legacy.selectedTeamId === 'number' ? legacy.selectedTeamId : undefined,
+        })
+      } catch {
+        return 'failed'
+      }
+    }
+    try {
+      await unlink(this.legacyCredsPath)
+    } catch {
+      // best effort: the file may already be gone
+    }
+    return existing ? 'already-in-secrets' : 'migrated'
   }
 
   startBrowserLogin(onComplete: (ok: boolean, error?: string) => void): { loginUrl: string } {
